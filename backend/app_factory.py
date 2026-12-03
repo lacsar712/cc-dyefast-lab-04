@@ -74,21 +74,23 @@ def _body(req: falcon.Request) -> dict[str, Any]:
     return json.loads(raw.decode("utf-8"))
 
 
+def _abort(resp: falcon.Response, status: int, detail: str) -> None:
+    _json(resp, {"detail": detail}, status)
+    resp.complete = True
+    raise falcon.HTTPStatus(STATUS_MAP.get(status, falcon.HTTP_400))
+
+
 def _user(req: falcon.Request, resp: falcon.Response) -> dict[str, Any]:
     u = read_session(req).get("user")
     if not u:
-        _json(resp, {"detail": "未登录"}, 401)
-        resp.complete = True
-        raise falcon.HTTPStatus(falcon.HTTP_401, description="未登录")
+        _abort(resp, 401, "未登录")
     return u
 
 
 def _write_user(req: falcon.Request, resp: falcon.Response) -> dict[str, Any]:
     u = _user(req, resp)
     if not can_write(u.get("role", "")):
-        _json(resp, {"detail": "观察员只读"}, 403)
-        resp.complete = True
-        raise falcon.HTTPStatus(falcon.HTTP_403, description="观察员只读")
+        _abort(resp, 403, "观察员只读")
     return u
 
 
@@ -192,6 +194,41 @@ class ReportResource:
         _json(resp, dye_gate.dye_report(lot_no))
 
 
+class PadDetailResource:
+    """轧染详情：落布态对账（拒绝条与切流锁）。"""
+
+    def on_get(self, req: falcon.Request, resp: falcon.Response, item_id: str) -> None:
+        _user(req, resp)
+        try:
+            item = pad_svc.get_item(int(item_id))
+        except (TypeError, ValueError):
+            _json(resp, {"detail": "记录不存在"}, 404)
+            return
+        if not item:
+            _json(resp, {"detail": "记录不存在"}, 404)
+            return
+        _json(resp, {"item": item, "revert_gate": dye_gate.pad_revert_gate(item["lot_no"])})
+
+
+class PadRevertGateResource:
+    def on_get(self, req: falcon.Request, resp: falcon.Response, lot_no: str) -> None:
+        _user(req, resp)
+        _json(resp, dye_gate.pad_revert_gate(lot_no))
+
+
+class PadListResource:
+    """轧染列表：正式开车册，已落布外，影子行只读归档。"""
+
+    def on_get(self, req: falcon.Request, resp: falcon.Response) -> None:
+        _user(req, resp)
+        _json(resp, {
+            "items": pad_svc.running_items(),
+            "shadowed": [r for r in pad_svc.list_items() if r.get("shadow")],
+            "summary": pad_svc.summarize(),
+            "page": pad_svc.page_bundle(),
+        })
+
+
 class CrudResource:
     def __init__(self, svc: Any, name: str) -> None:
         self.svc = svc
@@ -249,6 +286,9 @@ def create_app() -> falcon.App:
     app.add_route("/api/dye/self", SelfResource())
     app.add_route("/api/dye/triage", TriageResource())
     app.add_route("/api/dye/report/{lot_no}", ReportResource())
+    app.add_route("/api/pads/list", PadListResource())
+    app.add_route("/api/pads/detail/{item_id}", PadDetailResource())
+    app.add_route("/api/pad/revert-gate/{lot_no}", PadRevertGateResource())
     app.add_route("/api/policy", PolicyResource())
     app.add_route("/api/health", HealthResource())
     for name, svc in RESOURCES.items():

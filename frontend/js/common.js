@@ -6,6 +6,7 @@ window.DF = {
     test_no: "检测号", grade: "等级", dry_grade: "干摩", wet_grade: "湿摩", hours: "日晒小时",
     grade_no: "判级号", de_cmc: "ΔE", rank: "色差档", card_no: "色卡号",
     created_at: "创建", updated_at: "更新", actor: "操作人",
+    revertible: "可回退", refusal_reason: "拒因", locked: "切流锁", shadow: "影子行",
   },
   STATUS_CLASS: {
     "已点收": "st-ok", "待点收": "st-warn", "定方": "st-ok", "试配": "st-warn",
@@ -115,8 +116,9 @@ window.DF = {
       await this.loadSession(cfg.active);
       const refresh = async () => {
         try {
-          const data = await this.api("GET", cfg.apiBase);
+          const data = await this.api("GET", cfg.loadUrl || cfg.apiBase);
           this.renderTable(document.getElementById("data-table"), data.items || [], cfg.preferredKeys);
+          if (cfg.afterRender) cfg.afterRender(data.items || [], data);
           const box = document.getElementById("summary-box");
           if (box) box.textContent = JSON.stringify({ summary: data.summary, page: data.page }, null, 2);
           await this.loadTriageHint("triage-hint");

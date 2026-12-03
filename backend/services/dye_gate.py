@@ -16,7 +16,47 @@ def latest_recipe(lot_no: str):
     return _one("SELECT * FROM dye_recipe WHERE lot_no=? ORDER BY id DESC LIMIT 1", (lot_no,))
 
 def latest_pad(lot_no: str):
+    """正式集合里的最新轧车行（含影子行），保留兼容旧联读。"""
     return _one("SELECT * FROM pad_run WHERE lot_no=? ORDER BY id DESC LIMIT 1", (lot_no,))
+
+
+def latest_pad_fallen(lot_no: str):
+    """落布读：正式集合中的已落布行；与轧染中行拆开引用，不并成一行。"""
+    return _one(
+        "SELECT * FROM pad_run WHERE lot_no=? AND status='已落布' ORDER BY id DESC LIMIT 1",
+        (lot_no,),
+    )
+
+
+def latest_pad_running(lot_no: str):
+    """开车读：正式集合中的轧染中行。"""
+    return _one(
+        "SELECT * FROM pad_run WHERE lot_no=? AND status='轧染中' ORDER BY id DESC LIMIT 1",
+        (lot_no,),
+    )
+
+
+def pad_cut_locked(pad_id: int) -> bool:
+    with connect() as conn:
+        c = int(conn.execute(
+            "SELECT COUNT(*) AS c FROM dye_cut_ledger WHERE pad_run_id=? AND decision='lock'",
+            (pad_id,),
+        ).fetchone()["c"])
+    return bool(c)
+
+
+def pad_revert_gate(lot_no: str) -> dict[str, Any]:
+    """轧车回退灯：只要有已落布行即锁死，不得涂成可回退。"""
+    fallen = latest_pad_fallen(lot_no)
+    if fallen:
+        return {"ok": False, "revertible": False, "reason": "轧车已落布锁存：禁止回退轧染中",
+                "run_no": fallen.get("run_no"), "pad_id": fallen.get("id")}
+    p = latest_pad(lot_no)
+    if not p:
+        return {"ok": False, "revertible": False, "reason": "尚无轧染开车"}
+    if p.get("status") in ("轧染中", "待开"):
+        return {"ok": True, "revertible": True, "reason": "", "run_no": p.get("run_no"), "pad_id": p.get("id")}
+    return {"ok": False, "revertible": False, "reason": f"轧染状态异常：{p.get('status')}"}
 
 def latest_wash(lot_no: str):
     return _one("SELECT * FROM wash_fast WHERE lot_no=? ORDER BY id DESC LIMIT 1", (lot_no,))
@@ -42,8 +82,7 @@ def recipe_fixed(lot_no: str) -> bool:
     return bool(r and r.get("status") == "定方")
 
 def pad_fallen(lot_no: str) -> bool:
-    p = latest_pad(lot_no)
-    return bool(p and p.get("status") == "已落布")
+    return bool(latest_pad_fallen(lot_no))
 
 def wash_ok(lot_no: str) -> bool:
     w = latest_wash(lot_no)
@@ -73,13 +112,15 @@ def explain_blockers(lot_no: str) -> list[str]:
         reasons.append("尚无染液配方")
     elif r.get("status") != "定方":
         reasons.append("配方仍为试配")
-    p = latest_pad(lot_no)
+    p = latest_pad_fallen(lot_no)
     if not p:
-        reasons.append("尚无轧染开车")
-    elif p.get("status") == "待开":
-        reasons.append("轧染尚未开车")
-    elif p.get("status") == "轧染中":
-        reasons.append("轧染仍在开车中")
+        p = latest_pad(lot_no)
+        if not p:
+            reasons.append("尚无轧染开车")
+        elif p.get("status") == "待开":
+            reasons.append("轧染尚未开车")
+        elif p.get("status") == "轧染中":
+            reasons.append("轧染仍在开车中")
     for name, fn, ok_word in (
         ("皂洗", latest_wash, "达标"),
         ("摩擦", latest_rub, "达标"),
@@ -106,11 +147,15 @@ def can_seal_card(lot_no: str) -> dict[str, Any]:
     return {"ok": not blockers, "blockers": blockers, "lot_no": lot_no}
 
 def snapshot(lot_no: str) -> dict[str, Any]:
+    fallen = latest_pad_fallen(lot_no)
+    running = latest_pad_running(lot_no)
     return {
         "lot_no": lot_no,
         "cloth": latest_cloth(lot_no),
         "recipe": latest_recipe(lot_no),
         "pad": latest_pad(lot_no),
+        "pad_fallen": fallen,
+        "pad_running": running,
         "wash": latest_wash(lot_no),
         "rub": latest_rub(lot_no),
         "light": latest_light(lot_no),
@@ -119,7 +164,8 @@ def snapshot(lot_no: str) -> dict[str, Any]:
         "flags": {
             "cloth_ok": cloth_ready(lot_no),
             "recipe_ok": recipe_fixed(lot_no),
-            "pad_ok": pad_fallen(lot_no),
+            "pad_ok": bool(fallen),
+            "pad_revertible": pad_revert_gate(lot_no)["revertible"],
             "wash_ok": wash_ok(lot_no),
             "rub_ok": rub_ok(lot_no),
             "light_ok": light_ok(lot_no),
@@ -131,7 +177,10 @@ def snapshot(lot_no: str) -> dict[str, Any]:
 def lab_overview() -> dict[str, Any]:
     with connect() as conn:
         lots = [dict(r) for r in conn.execute("SELECT lot_no, status FROM cloth_lot ORDER BY id DESC LIMIT 40").fetchall()]
-        pending_pad = int(conn.execute("SELECT COUNT(*) AS c FROM pad_run WHERE status!='已落布'").fetchone()["c"])
+        pending_pad = int(conn.execute(
+            "SELECT COUNT(*) AS c FROM pad_run p WHERE p.status!='已落布' AND NOT EXISTS ("
+            "SELECT 1 FROM pad_run f WHERE f.lot_no=p.lot_no AND f.status='已落布')"
+        ).fetchone()["c"])
         fail_wash = int(conn.execute("SELECT COUNT(*) AS c FROM wash_fast WHERE status='未达标'").fetchone()["c"])
         draft_cards = int(conn.execute("SELECT COUNT(*) AS c FROM shade_card WHERE status='草稿色卡'").fetchone()["c"])
         reject = int(conn.execute("SELECT COUNT(*) AS c FROM delta_grade WHERE rank='退染'").fetchone()["c"])
@@ -165,10 +214,12 @@ def self_check() -> dict[str, Any]:
 
 def stage_matrix(lot_no: str) -> list[dict[str, Any]]:
     """八工序可读矩阵，供色卡页与验收脚本对照。"""
+    # 轧染档只读正式集合：已落布行优先，影子轧染中行不冒充主档。
+    pad_row = latest_pad_fallen(lot_no) or latest_pad(lot_no)
     rows = [
         ("坯布入厂", latest_cloth(lot_no), "已点收"),
         ("染液配方", latest_recipe(lot_no), "定方"),
-        ("轧染开车", latest_pad(lot_no), "已落布"),
+        ("轧染开车", pad_row, "已落布"),
         ("皂洗牢度", latest_wash(lot_no), "达标"),
         ("摩擦牢度", latest_rub(lot_no), "达标"),
         ("日晒牢度", latest_light(lot_no), "达标"),
@@ -178,13 +229,17 @@ def stage_matrix(lot_no: str) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for name, row, expect in rows:
         st = str((row or {}).get("status") or "缺失")
-        out.append({
+        item = {
             "stage": name,
             "status": st,
             "expect": expect,
             "ok": bool(row) and (st == expect or (name == "色差判级" and st == "已判" and (row or {}).get("rank") in ("A级", "B级"))),
             "present": bool(row),
-        })
+        }
+        if name == "轧染开车":
+            g = pad_revert_gate(lot_no) if row else {"revertible": False}
+            item["revertible"] = g["revertible"]
+        out.append(item)
     return out
 
 
@@ -219,7 +274,10 @@ def fastness_bundle(lot_no: str) -> dict[str, Any]:
 
 
 def pad_gate_for_fastness(lot_no: str) -> dict[str, Any]:
-    """轧染未落布时三项牢度写口应拒。"""
+    """轧染未落布时三项牢度写口应拒；已落布即放行，不被影子轧染中行拖住。"""
+    fallen = latest_pad_fallen(lot_no)
+    if fallen:
+        return {"ok": True, "reason": "", "run_no": fallen.get("run_no")}
     pad = latest_pad(lot_no)
     if not pad:
         return {"ok": False, "reason": "尚无轧染开车"}

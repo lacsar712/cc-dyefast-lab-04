@@ -108,6 +108,12 @@ def lot_snapshot(lot_no: str) -> dict[str, Any]:
         cloth = conn.execute("SELECT * FROM cloth_lot WHERE lot_no=? ORDER BY id DESC LIMIT 1", (lot_no,)).fetchone()
         recipe = conn.execute("SELECT * FROM dye_recipe WHERE lot_no=? ORDER BY id DESC LIMIT 1", (lot_no,)).fetchone()
         pad = conn.execute("SELECT * FROM pad_run WHERE lot_no=? ORDER BY id DESC LIMIT 1", (lot_no,)).fetchone()
+        pad_fallen = conn.execute(
+            "SELECT * FROM pad_run WHERE lot_no=? AND status='已落布' ORDER BY id DESC LIMIT 1", (lot_no,)).fetchone()
+        pad_running = conn.execute(
+            "SELECT * FROM pad_run WHERE lot_no=? AND status='轧染中' ORDER BY id DESC LIMIT 1", (lot_no,)).fetchone()
+        cut_rows = conn.execute(
+            "SELECT pad_run_id, decision, reason FROM dye_cut_ledger WHERE lot_no=? ORDER BY id", (lot_no,)).fetchall()
         wash = conn.execute("SELECT * FROM wash_fast WHERE lot_no=? ORDER BY id DESC LIMIT 1", (lot_no,)).fetchone()
         rub = conn.execute("SELECT * FROM rub_fast WHERE lot_no=? ORDER BY id DESC LIMIT 1", (lot_no,)).fetchone()
         light = conn.execute("SELECT * FROM light_fast WHERE lot_no=? ORDER BY id DESC LIMIT 1", (lot_no,)).fetchone()
@@ -118,6 +124,10 @@ def lot_snapshot(lot_no: str) -> dict[str, Any]:
         "cloth": dict(cloth) if cloth else None,
         "recipe": dict(recipe) if recipe else None,
         "pad": dict(pad) if pad else None,
+        # 坯布旁读：已落布与轧染中拆成两条引用，不并成一行。
+        "pad_fallen": dict(pad_fallen) if pad_fallen else None,
+        "pad_running": dict(pad_running) if pad_running else None,
+        "cut_ledger": [dict(r) for r in cut_rows],
         "wash": dict(wash) if wash else None,
         "rub": dict(rub) if rub else None,
         "light": dict(light) if light else None,

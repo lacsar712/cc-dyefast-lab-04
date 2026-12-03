@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
-from db import connect, ensure_db, now_iso
+from db import backfill_cut_locks, connect, ensure_db, now_iso
 
 def seed_data() -> None:
     ensure_db()
     with connect() as conn:
         if conn.execute("SELECT COUNT(*) AS c FROM cloth_lot").fetchone()["c"]:
+            backfill_cut_locks()
             return
         ts = now_iso()
         lots = [
@@ -84,3 +85,4 @@ def seed_data() -> None:
             ("SC-秋香03", "LOT-秋香03", "DG-02", "草稿色卡", "seed", "seed", ts, ts),
         )
         conn.commit()
+    backfill_cut_locks()

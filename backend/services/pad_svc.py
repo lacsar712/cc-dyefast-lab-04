@@ -6,17 +6,68 @@ from typing import Any
 
 from db import audit, connect, now_iso
 
+REVERT_BLOCK_MSG = "轧车已落布锁存：禁止回退轧染中，须保持已落布"
+LOCK_REASON = "落布完成，切流锁存"
+
+
+def _ensure_lock(conn, item: dict[str, Any], actor: str) -> None:
+    """把已落布切流锁烙进染程切流账册；同车只锁一次。"""
+    conn.execute(
+        "INSERT OR IGNORE INTO dye_cut_ledger"
+        "(pad_run_id, run_no, lot_no, from_status, to_status, decision, reason, actor, created_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?)",
+        (item["id"], item["run_no"], item["lot_no"], "", "已落布", "lock", LOCK_REASON, actor, now_iso()),
+    )
+
+
+def _record_refusal(conn, item: dict[str, Any], actor: str) -> None:
+    conn.execute(
+        "INSERT INTO dye_cut_ledger"
+        "(pad_run_id, run_no, lot_no, from_status, to_status, decision, reason, actor, created_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?)",
+        (item["id"], item["run_no"], item["lot_no"], "已落布", "轧染中", "refuse", REVERT_BLOCK_MSG, actor, now_iso()),
+    )
+
+
+def _decorate(conn, row: Any) -> dict[str, Any]:
+    d = dict(row)
+    locked = int(conn.execute(
+        "SELECT COUNT(*) AS c FROM dye_cut_ledger WHERE pad_run_id=? AND decision='lock'",
+        (d["id"],),
+    ).fetchone()["c"])
+    ref = conn.execute(
+        "SELECT reason FROM dye_cut_ledger WHERE pad_run_id=? AND decision='refuse' ORDER BY id DESC LIMIT 1",
+        (d["id"],),
+    ).fetchone()
+    # 同批已有已落布行时，多出来的轧染中行是偷回退影子，只读归档不入正式开车册。
+    fallen = conn.execute(
+        "SELECT id FROM pad_run WHERE lot_no=? AND status='已落布' ORDER BY id DESC LIMIT 1",
+        (d["lot_no"],),
+    ).fetchone()
+    d["locked"] = bool(locked)
+    d["shadow"] = bool(fallen and d.get("status") == "轧染中" and int(fallen["id"]) != int(d["id"]))
+    # 本链只拦已落布回退轧染中；其余状态仍可回退。
+    d["revertible"] = not (d.get("status") == "已落布")
+    d["refusal_reason"] = (ref["reason"] if ref else "") if d.get("status") == "已落布" else ""
+    return d
+
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
     with connect() as conn:
         rows = conn.execute("SELECT * FROM pad_run ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    return [dict(r) for r in rows]
+        return [_decorate(conn, r) for r in rows]
+
+
+def running_items(limit: int = 200) -> list[dict[str, Any]]:
+    """正式开车册：已落布外，影子行只读归档、不混入轧染列表。"""
+    items = list_items(limit)
+    return [r for r in items if not r.get("shadow")]
 
 
 def get_item(item_id: int) -> dict[str, Any] | None:
     with connect() as conn:
         r = conn.execute("SELECT * FROM pad_run WHERE id=?", (item_id,)).fetchone()
-    return dict(r) if r else None
+        return _decorate(conn, r) if r else None
 
 
 def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
@@ -62,15 +113,32 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
         raise ValueError("状态不能为空")
     from services.policy import transition_note, validate_status
     validate_status("pad_run", status)
-    old = get_item(item_id)
-    if not old:
-        raise ValueError("记录不存在")
+    # BEGIN IMMEDIATE：两端同刻回退也只能串行判定，后到者必见已落布。
     with connect() as conn:
-        conn.execute(
-            "UPDATE pad_run SET status=?, updated_at=? WHERE id=?",
-            (status, now_iso(), item_id),
-        )
-        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            r = conn.execute("SELECT * FROM pad_run WHERE id=?", (item_id,)).fetchone()
+            if not r:
+                raise ValueError("记录不存在")
+            old = dict(r)
+            if old.get("status") == "已落布":
+                _ensure_lock(conn, old, actor)
+                if status == "轧染中":
+                    _record_refusal(conn, old, actor)
+                    conn.commit()
+                    raise ValueError(REVERT_BLOCK_MSG)
+                if status != "已落布":
+                    conn.commit()
+                    raise ValueError("轧车已落布锁存：只可保持已落布")
+            conn.execute(
+                "UPDATE pad_run SET status=?, updated_at=? WHERE id=?",
+                (status, now_iso(), item_id),
+            )
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
     audit("pad_run", item_id, "status", transition_note("pad_run", str(old.get("status")), status), actor)
     item = get_item(item_id)
     if not item:

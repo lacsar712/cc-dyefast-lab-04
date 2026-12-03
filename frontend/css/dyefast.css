@@ -95,6 +95,15 @@ table.data th, table.data td {
 .st-ok { color: var(--ok); font-weight: 600; }
 .st-warn { color: var(--warn); font-weight: 600; }
 .st-bad { color: var(--bad); font-weight: 600; }
+.pad-strip {
+  border-left: 3px solid var(--ok);
+  background: rgba(90, 120, 90, 0.12);
+  padding: 0.4rem 0.65rem;
+  margin: 0.3rem 0;
+  border-radius: 4px;
+  font-size: 0.9rem;
+}
+.pad-strip.locked { border-left-color: var(--bad); background: rgba(160, 60, 50, 0.14); }
 .flash {
   background: #3a2420;
   border: 1px solid var(--bad);
